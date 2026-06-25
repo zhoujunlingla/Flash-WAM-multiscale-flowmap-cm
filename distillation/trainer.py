@@ -84,6 +84,12 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                             f"mode = {self.action_distill_mode}")
             if self.action_aware:
                 logger.info(f"  action_aware_weight = {config.action_aware_weight}")
+            if getattr(config, "multi_scale_cm", False):
+                logger.info("Multi-scale teacher flow-map CM enabled")
+                logger.info(f"  ms_stride_ratios = {config.ms_stride_ratios}")
+                logger.info(f"  ms_loss_weights = {config.ms_loss_weights}")
+                logger.info(f"  ms_long_warmup_steps = {config.ms_long_warmup_steps}")
+                logger.info(f"  ms_teacher_flow_mode = {config.ms_teacher_flow_mode}")
             logger.info(f"Empty embedding shape: {self.empty_emb.shape}")
 
         # ==============================================================
@@ -238,6 +244,8 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             mode.append("action")
         if self.action_aware:
             mode.append("action_aware")
+        if getattr(config, "multi_scale_cm", False):
+            mode.append("multi_scale_cm")
         mode_str = "+".join(mode) if mode else "none"
         logger.info(f"Starting LCM {mode_str} distillation for {config.max_train_steps} steps ...")
         if self.distill_video:
@@ -247,6 +255,10 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                         f"({config.num_train_timesteps} / {config.num_ddim_timesteps_action})")
             logger.info(f"  action_loss_weight = {config.action_loss_weight}")
             logger.info(f"  action_distill_mode = {self.action_distill_mode}")
+        if getattr(config, "multi_scale_cm", False):
+            logger.info(f"  multi_scale ratios = {config.ms_stride_ratios}")
+            logger.info(f"  multi_scale weights = {config.ms_loss_weights}")
+            logger.info(f"  multi_scale long warmup = {config.ms_long_warmup_steps}")
         logger.info(f"  Teacher CFG: [{config.cfg_min}, {config.cfg_max}]")
         logger.info(f"  EMA decay: {config.ema_decay}")
         logger.info(f"  Loss: {config.loss_type}")
