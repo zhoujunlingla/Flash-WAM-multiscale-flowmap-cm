@@ -6,7 +6,10 @@ from config import cfg as base_cfg
 
 cfg = deepcopy(base_cfg)
 
-cfg.__name__ = "Flash-WAM RoboTwin: video 1 step, action 2 steps"
+cfg.__name__ = (
+    "Flash-WAM RoboTwin official CM + short-stride auxiliary CM: "
+    "video 1 step, action 2 steps"
+)
 
 cfg.distill_mode = os.environ.get("DISTILL_MODE", "flashwam")
 cfg.distill_video = True
@@ -19,6 +22,11 @@ cfg.num_ddim_timesteps_action = 2
 cfg.action_distill_mode = "x0"
 cfg.action_loss_weight = 1.0
 cfg.action_aware_weight = 0.01
+
+cfg.multi_scale_cm = True
+cfg.short_ratio = 0.25
+cfg.short_weight = 0.1
+cfg.short_warmup_steps = 500
 
 cfg.snr_shift = 5.0
 cfg.action_snr_shift = 1.0
@@ -37,7 +45,7 @@ cfg.beta2 = 0.999
 cfg.weight_decay = 0.0
 cfg.max_grad_norm = 2.0
 cfg.warmup_steps = 100
-cfg.max_train_steps = int(os.environ.get("MAX_TRAIN_STEPS", "10000"))
+cfg.max_train_steps = int(os.environ.get("MAX_TRAIN_STEPS", "2000"))
 
 cfg.batch_size = 1
 cfg.gradient_accumulation_steps = 8
@@ -47,11 +55,13 @@ cfg.cfg_prob = 0.0
 
 cfg.save_interval = int(os.environ.get("SAVE_INTERVAL", "500"))
 cfg.gc_interval = 50
-cfg.enable_wandb = os.environ.get("ENABLE_WANDB", "0").lower() in {
+cfg.enable_wandb = os.environ.get("ENABLE_WANDB", "1").lower() in {
     "1",
     "true",
     "yes",
     "on",
 }
-cfg.wandb_entity = None
+cfg.wandb_project = os.environ.get("WANDB_PROJECT", "wam-speedup")
+cfg.wandb_entity = os.environ.get("WANDB_ENTITY", None)
+cfg.wandb_run_name = os.environ.get("WANDB_NAME", None)
 cfg.seed = 42

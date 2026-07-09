@@ -98,21 +98,14 @@ cfg.action_distill_mode = "x0"          # action consistency function parametriz
 cfg.action_aware_weight = 0.01          # small weight for action-aware regularizer
 
 # ============================================================
-# Multi-scale teacher flow-map consistency (disabled by default)
+# Official CM + short-stride auxiliary CM (disabled by default)
 # ============================================================
-# This keeps Flash-WAM's modality-aware consistency functions but replaces the
-# single teacher target with short-skip + deploy-skip teacher flow-map targets.
-# It borrows the long-skip/variable-interval idea from rCM/FastGen without
-# adding score regularization, DMD, fake score, or any inference-time change.
-cfg.multi_scale_cm = os.environ.get("MULTI_SCALE_CM", "0") == "1"
-cfg.ms_stride_ratios = [
-    float(x) for x in os.environ.get("MS_STRIDE_RATIOS", "0.25,1.0").split(",")
-]
-cfg.ms_loss_weights = [
-    float(x) for x in os.environ.get("MS_LOSS_WEIGHTS", "0.3,1.0").split(",")
-]
-cfg.ms_long_warmup_steps = int(os.environ.get("MS_LONG_WARMUP_STEPS", "2000"))
-cfg.ms_teacher_flow_mode = os.environ.get("MS_TEACHER_FLOW_MODE", "single_euler")
+# Ratio 1 is always the complete official objective. The optional ratio-0.25
+# target is additive and uses the same single-Euler teacher construction.
+cfg.multi_scale_cm = False
+cfg.short_ratio = 0.25
+cfg.short_weight = 0.1
+cfg.short_warmup_steps = 500
 
 # ============================================================
 # LCM Hyperparameters
@@ -145,6 +138,10 @@ cfg.cfg_prob = 0.0                # no random CFG dropout — teacher handles CF
 # ============================================================
 cfg.save_interval = int(os.environ.get("SAVE_INTERVAL", "1000"))
 cfg.gc_interval = 50
-cfg.enable_wandb = os.environ.get("ENABLE_WANDB", "1") == "1"
-cfg.wandb_entity = None
+cfg.enable_wandb = os.environ.get("ENABLE_WANDB", "1").lower() in {
+    "1", "true", "yes", "on"
+}
+cfg.wandb_project = os.environ.get("WANDB_PROJECT", "wam-speedup")
+cfg.wandb_entity = os.environ.get("WANDB_ENTITY", None)
+cfg.wandb_run_name = os.environ.get("WANDB_NAME", None)
 cfg.seed = 42

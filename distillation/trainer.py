@@ -25,6 +25,20 @@ try:
 except ImportError:
     HAS_WANDB = False
 
+
+def _load_wandb_env_file():
+    env_path = Path.home() / "wandb-local-env.sh"
+    if not env_path.exists():
+        return
+    # ponytail: this generated file contains only simple export assignments.
+    for raw in env_path.read_text().splitlines():
+        line = raw.strip()
+        if not line.startswith("export ") or "=" not in line:
+            continue
+        key, value = line[len("export "):].split("=", 1)
+        if key not in os.environ:
+            os.environ[key] = value.strip().strip("'").strip('"')
+
 from data import DataMixin
 from step import StepMixin
 from ema import update_ema
@@ -50,10 +64,14 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             config, 'num_ddim_timesteps_action', config.num_ddim_timesteps)
 
         # WandB
-        if config.enable_wandb and HAS_WANDB and config.rank == 0:
+        if config.enable_wandb and config.rank == 0:
+            _load_wandb_env_file()
+            if not HAS_WANDB:
+                raise RuntimeError("ENABLE_WANDB=1 but wandb is not installed")
             wandb.init(
-                project="lcm_video_distill_lingbot_va",
+                project=getattr(config, "wandb_project", "wam-speedup"),
                 entity=getattr(config, "wandb_entity", None),
+                name=getattr(config, "wandb_run_name", None),
                 config=dict(config),
             )
 
@@ -85,11 +103,12 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             if self.action_aware:
                 logger.info(f"  action_aware_weight = {config.action_aware_weight}")
             if getattr(config, "multi_scale_cm", False):
-                logger.info("Multi-scale teacher flow-map CM enabled")
-                logger.info(f"  ms_stride_ratios = {config.ms_stride_ratios}")
-                logger.info(f"  ms_loss_weights = {config.ms_loss_weights}")
-                logger.info(f"  ms_long_warmup_steps = {config.ms_long_warmup_steps}")
-                logger.info(f"  ms_teacher_flow_mode = {config.ms_teacher_flow_mode}")
+                logger.info("Official CM + short-stride auxiliary CM enabled")
+                logger.info("  official_ratio = 1.0, official_weight = 1.0")
+                logger.info(f"  short_ratio = {config.short_ratio}")
+                logger.info(f"  short_weight = {config.short_weight}")
+                logger.info(f"  short_warmup_steps = {config.short_warmup_steps}")
+                logger.info("  teacher endpoint = single Euler")
             logger.info(f"Empty embedding shape: {self.empty_emb.shape}")
 
         # ==============================================================
@@ -180,6 +199,10 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                 logger.info(f"LR scheduler fast-forwarded to step {self.step}, "
                             f"lr={self.lr_scheduler.get_last_lr()[0]:.2e}")
 
+        self.ms_warmup_origin_step = self.step
+        if config.rank == 0 and getattr(config, "multi_scale_cm", False):
+            logger.info(f"Short auxiliary warmup origin step = {self.ms_warmup_origin_step}")
+
         # ==============================================================
         # Dataset — same as native
         # ==============================================================
@@ -245,7 +268,7 @@ class FlashWAMDistiller(DataMixin, StepMixin):
         if self.action_aware:
             mode.append("action_aware")
         if getattr(config, "multi_scale_cm", False):
-            mode.append("multi_scale_cm")
+            mode.append("short_stride_aux_cm")
         mode_str = "+".join(mode) if mode else "none"
         logger.info(f"Starting LCM {mode_str} distillation for {config.max_train_steps} steps ...")
         if self.distill_video:
@@ -256,17 +279,21 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             logger.info(f"  action_loss_weight = {config.action_loss_weight}")
             logger.info(f"  action_distill_mode = {self.action_distill_mode}")
         if getattr(config, "multi_scale_cm", False):
-            logger.info(f"  multi_scale ratios = {config.ms_stride_ratios}")
-            logger.info(f"  multi_scale weights = {config.ms_loss_weights}")
-            logger.info(f"  multi_scale long warmup = {config.ms_long_warmup_steps}")
+            logger.info("  objective = 1.0 * official_CM_ratio1 "
+                        "+ current_short_weight * short_aux_CM_ratio0.25")
+            logger.info(f"  short_weight max/warmup/origin = {config.short_weight}/"
+                        f"{config.short_warmup_steps}/{self.ms_warmup_origin_step}")
         logger.info(f"  Teacher CFG: [{config.cfg_min}, {config.cfg_max}]")
         logger.info(f"  EMA decay: {config.ema_decay}")
         logger.info(f"  Loss: {config.loss_type}")
 
         self.optimizer.zero_grad()
         acc_losses = []
-        acc_video_losses = []
-        acc_action_losses = []
+        acc_official_video_losses = []
+        acc_official_action_losses = []
+        acc_short_video_losses = []
+        acc_short_action_losses = []
+        acc_short_weights = []
         acc_action_aware_losses = []
         step_in_acc = 0
 
@@ -280,8 +307,11 @@ class FlashWAMDistiller(DataMixin, StepMixin):
             batch = self._get_next_batch()
             result = self._train_step(batch, step_in_acc)
             acc_losses.append(result["loss"])
-            acc_video_losses.append(result["video_loss"])
-            acc_action_losses.append(result["action_loss"])
+            acc_official_video_losses.append(result["official_video_loss"])
+            acc_official_action_losses.append(result["official_action_loss"])
+            acc_short_video_losses.append(result["short_video_loss"])
+            acc_short_action_losses.append(result["short_action_loss"])
+            acc_short_weights.append(result["short_weight"])
             acc_action_aware_losses.append(result["action_aware_loss"])
             step_in_acc += 1
 
@@ -306,12 +336,23 @@ class FlashWAMDistiller(DataMixin, StepMixin):
 
                 lr = self.lr_scheduler.get_last_lr()[0]
                 avg_loss = dist_mean(torch.stack(acc_losses).sum()).item()
-                avg_video_loss = dist_mean(torch.stack(acc_video_losses).sum()).item()
-                avg_action_loss = dist_mean(torch.stack(acc_action_losses).sum()).item()
-                avg_action_aware_loss = dist_mean(torch.stack(acc_action_aware_losses).sum()).item()
+                avg_official_video_loss = dist_mean(
+                    torch.stack(acc_official_video_losses).mean()).item()
+                avg_official_action_loss = dist_mean(
+                    torch.stack(acc_official_action_losses).mean()).item()
+                avg_short_video_loss = dist_mean(
+                    torch.stack(acc_short_video_losses).mean()).item()
+                avg_short_action_loss = dist_mean(
+                    torch.stack(acc_short_action_losses).mean()).item()
+                avg_short_weight = sum(acc_short_weights) / len(acc_short_weights)
+                avg_action_aware_loss = dist_mean(
+                    torch.stack(acc_action_aware_losses).mean()).item()
                 acc_losses = []
-                acc_video_losses = []
-                acc_action_losses = []
+                acc_official_video_losses = []
+                acc_official_action_losses = []
+                acc_short_video_losses = []
+                acc_short_action_losses = []
+                acc_short_weights = []
                 acc_action_aware_losses = []
                 step_in_acc = 0
 
@@ -329,15 +370,22 @@ class FlashWAMDistiller(DataMixin, StepMixin):
                     }
                     log_dict = {
                         "loss/total": avg_loss,
+                        "train/loss": avg_loss,
+                        "train/step": self.step,
                         "train/grad_norm": total_norm.item(),
                         "train/lr": lr,
+                        "train/short_weight": avg_short_weight,
+                        "loss/official_video_raw": avg_official_video_loss,
+                        "loss/official_action_raw": avg_official_action_loss,
+                        "loss/short_video_raw": avg_short_video_loss,
+                        "loss/short_action_raw": avg_short_action_loss,
                     }
                     if self.distill_video:
-                        postfix["v"] = f"{avg_video_loss:.4f}"
-                        log_dict["loss/video_consistency"] = avg_video_loss
+                        postfix["ov"] = f"{avg_official_video_loss:.4f}"
+                        postfix["sv"] = f"{avg_short_video_loss:.4f}"
                     if self.distill_action:
-                        postfix["a"] = f"{avg_action_loss:.4f}"
-                        log_dict["loss/action_consistency"] = avg_action_loss
+                        postfix["oa"] = f"{avg_official_action_loss:.4f}"
+                        postfix["sa"] = f"{avg_short_action_loss:.4f}"
                     if self.action_aware:
                         postfix["aa"] = f"{avg_action_aware_loss:.4f}"
                         log_dict["loss/action_aware"] = avg_action_aware_loss

@@ -4,7 +4,11 @@ import torch.nn.functional as F
 from einops import rearrange
 
 from utils import data_seq_to_patch, logger
-from consistency import scalings_for_boundary_conditions
+from consistency import (
+    cm_scales,
+    end_ids_from_ratio,
+    scalings_for_boundary_conditions,
+)
 
 
 class StepMixin:
@@ -41,39 +45,22 @@ class StepMixin:
         return c_skip * noisy_latent + c_out * pred_x0
 
     # ==================================================================
-    # Multi-scale teacher flow-map helpers
+    # Official CM + short-stride auxiliary CM helpers
     # ==================================================================
-    def _get_ms_ratios_and_weights(self):
-        if not getattr(self.config, "multi_scale_cm", False):
-            return [1.0], [1.0]
-
-        ratios = list(getattr(self.config, "ms_stride_ratios", [0.25, 1.0]))
-        weights = list(getattr(self.config, "ms_loss_weights", [0.3, 1.0]))
-        if len(ratios) != len(weights):
-            raise ValueError("ms_stride_ratios and ms_loss_weights must have the same length")
-
-        max_ratio = max(ratios)
-        warmup_steps = int(getattr(self.config, "ms_long_warmup_steps", 0))
-        if warmup_steps > 0 and len(ratios) > 1:
-            long_gain = min(float(max(self.step, 0)) / float(warmup_steps), 1.0)
-            weights = [
-                w * long_gain if r == max_ratio else w
-                for r, w in zip(ratios, weights)
-            ]
-
-        if sum(weights) <= 0:
-            weights = [1.0 for _ in ratios]
-        total = sum(weights)
-        return ratios, [w / total for w in weights]
+    def _get_cm_scales(self):
+        return cm_scales(
+            getattr(self.config, "multi_scale_cm", False),
+            self.step,
+            self.ms_warmup_origin_step,
+            self.config.short_ratio,
+            self.config.short_weight,
+            self.config.short_warmup_steps,
+        )
 
     def _ids_to_sigma_timestep(self, scheduler, ids):
         sigmas = scheduler.sigmas[ids].to(self.device)
         timesteps = scheduler.timesteps[ids].to(self.device)
         return sigmas, timesteps
-
-    def _end_ids_from_ratio(self, start_ids, base_k, ratio):
-        stride = max(1, int(round(float(base_k) * float(ratio))))
-        return (start_ids + stride).clamp(max=self.config.num_train_timesteps - 1)
 
     def _huber_or_l2_video(self, pred, target):
         if self.config.loss_type == "huber":
@@ -104,11 +91,6 @@ class StepMixin:
 
         # ---- 1. Prepare input_dict (identical to native training) ----
         input_dict = self._prepare_input_dict(batch)
-        if getattr(self.config, "multi_scale_cm", False):
-            flow_mode = getattr(self.config, "ms_teacher_flow_mode", "single_euler")
-            if flow_mode != "single_euler":
-                raise NotImplementedError(
-                    "Only MS_TEACHER_FLOW_MODE=single_euler is implemented in this branch")
 
         # ---- 2. Compute sigma_start and sigma_end for LCM (video) ----
         video_timesteps = input_dict['latent_dict']['timesteps'][0]  # [F]
@@ -117,15 +99,16 @@ class StepMixin:
             (sched_ts[:, None] - video_timesteps.cpu()).abs(), dim=0)  # [F]
 
         sigma_start = self.train_scheduler_latent.sigmas[video_ts_ids].to(self.device)
-        ms_ratios, ms_weights = self._get_ms_ratios_and_weights()
+        scales = self._get_cm_scales()
+        current_short_weight = scales[1][2] if len(scales) == 2 else 0.0
         video_ms = []
-        for ratio, weight in zip(ms_ratios, ms_weights):
-            end_ids = self._end_ids_from_ratio(video_ts_ids, self.k, ratio)
+        for name, ratio, _ in scales:
+            end_ids = end_ids_from_ratio(
+                video_ts_ids, self.k, ratio, self.config.num_train_timesteps - 1)
             sigma_end, timesteps_end = self._ids_to_sigma_timestep(
                 self.train_scheduler_latent, end_ids)
             video_ms.append({
-                "ratio": ratio,
-                "weight": weight,
+                "name": name,
                 "sigma_end": sigma_end,
                 "timesteps_end": timesteps_end,
             })
@@ -140,13 +123,13 @@ class StepMixin:
 
             sigma_start_action = self.train_scheduler_action.sigmas[action_ts_ids].to(self.device)
             action_ms = []
-            for ratio, weight in zip(ms_ratios, ms_weights):
-                end_ids_action = self._end_ids_from_ratio(action_ts_ids, self.k_action, ratio)
+            for _, ratio, _ in scales:
+                end_ids_action = end_ids_from_ratio(
+                    action_ts_ids, self.k_action, ratio,
+                    self.config.num_train_timesteps - 1)
                 sigma_end_action, timesteps_end_action = self._ids_to_sigma_timestep(
                     self.train_scheduler_action, end_ids_action)
                 action_ms.append({
-                    "ratio": ratio,
-                    "weight": weight,
                     "sigma_end_action": sigma_end_action,
                     "timesteps_end_action": timesteps_end_action,
                 })
@@ -173,7 +156,7 @@ class StepMixin:
             # CFG combination (video only — action_guidance_scale=1, no CFG)
             video_v_cfg = video_v_uncond + cfg_scale * (video_v_cond - video_v_uncond)
 
-            # Video/action Euler flow-map endpoints at multiple scales.
+            # Single-Euler endpoints: official ratio 1 first, then short if active.
             video_v_cfg_5d = self._extract_video_v(video_v_cfg, ref_shape, B)
             sigma_s = sigma_start[None, None, :, None, None].to(video_v_cfg_5d)
             z_start = input_dict['latent_dict']['noisy_latents']
@@ -187,8 +170,7 @@ class StepMixin:
                 sigma_e = v_info["sigma_end"][None, None, :, None, None].to(video_v_cfg_5d)
                 z_end_t = z_start + video_v_cfg_5d * (sigma_e - sigma_s)
                 item = {
-                    "ratio": v_info["ratio"],
-                    "weight": v_info["weight"],
+                    "name": v_info["name"],
                     "z_end_t": z_end_t,
                     "sigma_end": v_info["sigma_end"],
                     "timesteps_end": v_info["timesteps_end"],
@@ -237,9 +219,11 @@ class StepMixin:
                     sigma_start_action,
                 )
 
-        # ---- 5/6. Target student predictions and weighted multi-scale losses ----
-        video_loss = torch.tensor(0.0, device=self.device)
-        action_loss = torch.tensor(0.0, device=self.device)
+        # ---- 5/6. Target predictions and raw per-stride losses ----
+        official_video_loss = torch.tensor(0.0, device=self.device)
+        official_action_loss = torch.tensor(0.0, device=self.device)
+        short_video_loss = torch.tensor(0.0, device=self.device)
+        short_action_loss = torch.tensor(0.0, device=self.device)
         for item in teacher_endpoints:
             input_dict_end = {
                 'latent_dict': {
@@ -282,18 +266,25 @@ class StepMixin:
                             item["sigma_end_action"],
                         )
 
-            weight = float(item["weight"])
             if self.distill_video:
-                video_loss = video_loss + weight * self._huber_or_l2_video(
+                raw_video_loss = self._huber_or_l2_video(
                     student_video_pred,
                     target_video_pred,
                 )
+                if item["name"] == "official":
+                    official_video_loss = raw_video_loss
+                else:
+                    short_video_loss = raw_video_loss
             if self.distill_action:
-                action_loss = action_loss + weight * self._huber_or_l2_action(
+                raw_action_loss = self._huber_or_l2_action(
                     student_action_pred,
                     target_action_pred,
                     actions_mask,
                 )
+                if item["name"] == "official":
+                    official_action_loss = raw_action_loss
+                else:
+                    short_action_loss = raw_action_loss
 
         # ---- 6b. Action-aware regularizer (native flow matching MSE) ----
         action_aware_loss = torch.tensor(0.0, device=self.device)
@@ -304,8 +295,12 @@ class StepMixin:
             aa_diff = (student_action_v.float() - action_targets.float().detach()) * mask
             action_aware_loss = (aa_diff ** 2).sum() / mask.sum().clamp(min=1)
 
-        loss = video_loss + self.config.action_loss_weight * action_loss \
-               + getattr(self.config, 'action_aware_weight', 0.0) * action_aware_loss
+        official_loss = official_video_loss \
+            + self.config.action_loss_weight * official_action_loss \
+            + getattr(self.config, 'action_aware_weight', 0.0) * action_aware_loss
+        short_loss = short_video_loss \
+            + self.config.action_loss_weight * short_action_loss
+        loss = official_loss + current_short_weight * short_loss
 
         loss = loss / self.gradient_accumulation_steps
 
@@ -318,8 +313,11 @@ class StepMixin:
 
         return {
             "loss": loss.detach(),
-            "video_loss": video_loss.detach(),
-            "action_loss": action_loss.detach() if self.distill_action else action_loss,
+            "official_video_loss": official_video_loss.detach(),
+            "official_action_loss": official_action_loss.detach(),
+            "short_video_loss": short_video_loss.detach(),
+            "short_action_loss": short_action_loss.detach(),
+            "short_weight": current_short_weight,
             "action_aware_loss": action_aware_loss.detach() if self.action_aware else action_aware_loss,
             "should_sync": should_sync,
         }
